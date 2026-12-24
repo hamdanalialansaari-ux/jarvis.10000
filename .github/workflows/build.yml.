@@ -1,0 +1,181 @@
+name: Build Jarvis APK
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Create the app
+        run: |
+          mkdir -p app/src/main/java/com/my/jarvis
+          cat > settings.gradle << 'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle << 'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+            namespace 'com.my.jarvis'
+            compileSdk 35
+            defaultConfig { applicationId 'com.my.jarvis'; minSdk 26; targetSdk 34; versionCode 1; versionName '1.0' }
+            compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml << 'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <application android:label="Jarvis" android:allowBackup="false" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true" android:windowSoftInputMode="adjustResize">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/my/jarvis/MainActivity.java << 'EOF'
+          package com.my.jarvis;
+
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.widget.*;
+          import java.io.*;
+          import java.net.*;
+          import java.util.Scanner;
+          import org.json.*;
+
+          public class MainActivity extends Activity {
+            static final String MODEL = "gemini-3.8-flash";
+            LinearLayout log;
+            ScrollView scroll;
+            EditText input;
+            Button send;
+            JSONArray history = new JSONArray();
+
+            @Override
+            protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              LinearLayout root = new LinearLayout(this);
+              root.setOrientation(LinearLayout.VERTICAL);
+              root.setPadding(32, 32, 32, 32);
+              Button keyButton = new Button(this);
+              keyButton.setText("Set API key");
+              keyButton.setOnClickListener(v -> askKey());
+              root.addView(keyButton);
+              scroll = new ScrollView(this);
+              log = new LinearLayout(this);
+              log.setOrientation(LinearLayout.VERTICAL);
+              scroll.addView(log);
+              root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+              input = new EditText(this);
+              input.setHint("Ask Jarvis");
+              root.addView(input);
+              send = new Button(this);
+              send.setText("Send");
+              send.setOnClickListener(v -> send());
+              root.addView(send);
+              setContentView(root);
+              add("Hello, I am Jarvis. Tap Set API key first.");
+            }
+
+            TextView add(String text) {
+              TextView t = new TextView(this);
+              t.setText(text);
+              t.setTextSize(17);
+              t.setPadding(0, 16, 0, 16);
+              t.setTextIsSelectable(true);
+              log.addView(t);
+              scroll.post(() -> scroll.fullScroll(ScrollView.FOCUS_DOWN));
+              return t;
+            }
+
+            String key() {
+              return getPreferences(MODE_PRIVATE).getString("key", "");
+            }
+
+            void askKey() {
+              EditText e = new EditText(this);
+              e.setInputType(129);
+              new android.app.AlertDialog.Builder(this)
+                .setTitle("Paste your Gemini API key")
+                .setView(e)
+                .setPositiveButton("Save", (d, w) ->
+                  getPreferences(MODE_PRIVATE).edit().putString("key", e.getText().toString().trim()).apply())
+                .show();
+            }
+
+            void send() {
+              String q = input.getText().toString().trim();
+              if (q.isEmpty()) return;
+              if (key().isEmpty()) { askKey(); return; }
+              input.setText("");
+              send.setEnabled(false);
+              add("You: " + q);
+              TextView out = add("Jarvis is thinking...");
+              new Thread(() -> {
+                String answer;
+                try {
+                  JSONObject user = message("user", q);
+                  JSONArray contents = new JSONArray(history.toString()).put(user);
+                  answer = ask(contents);
+                  history.put(user).put(message("model", answer));
+                } catch (Exception ex) {
+                  answer = "Error: " + ex.getMessage();
+                }
+                String result = answer;
+                runOnUiThread(() -> {
+                  out.setText("Jarvis: " + result);
+                  send.setEnabled(true);
+                });
+              }).start();
+            }
+
+            JSONObject message(String role, String text) throws JSONException {
+              return new JSONObject().put("role", role)
+                .put("parts", new JSONArray().put(new JSONObject().put("text", text)));
+            }
+
+            String ask(JSONArray contents) throws Exception {
+              URL url = new URL("https://generativelanguage.googleapis.com/v1beta/models/" + MODEL + ":generateContent");
+              HttpURLConnection c = (HttpURLConnection) url.openConnection();
+              c.setRequestMethod("POST");
+              c.setRequestProperty("Content-Type", "application/json");
+              c.setRequestProperty("x-goog-api-key", key());
+              c.setDoOutput(true);
+              c.setConnectTimeout(20000);
+              c.setReadTimeout(90000);
+              try (OutputStream os = c.getOutputStream()) {
+                os.write(new JSONObject().put("contents", contents).toString().getBytes("UTF-8"));
+              }
+              int code = c.getResponseCode();
+              InputStream in = code < 400 ? c.getInputStream() : c.getErrorStream();
+              String body = new Scanner(in, "UTF-8").useDelimiter("\\A").next();
+              if (code >= 400) throw new IOException(code + " " + new JSONObject(body).getJSONObject("error").getString("message"));
+              JSONArray parts = new JSONObject(body).getJSONArray("candidates").getJSONObject(0)
+                .getJSONObject("content").getJSONArray("parts");
+              StringBuilder text = new StringBuilder();
+              for (int i = 0; i < parts.length(); i++) text.append(parts.getJSONObject(i).optString("text"));
+              return text.toString();
+            }
+          }
+          EOF
+      - name: Build
+        run: gradle assembleDebug
+      - name: Put the APK in Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk Jarvis.apk
+          gh release create "v${{ github.run_number }}" Jarvis.apk --repo "$GITHUB_REPOSITORY" --title "Jarvis ${{ github.run_number }}" --notes "Jarvis app"
